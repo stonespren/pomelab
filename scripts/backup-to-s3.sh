@@ -3,7 +3,8 @@
 # backup-to-s3.sh — Copy Nextcloud AIO's Borg backups to S3-compatible storage.
 #
 # AIO writes consistent, encrypted Borg archives to BORG_BACKUP_DIR. This mirrors
-# that directory to s3://S3_BUCKET/S3_PREFIX/ with rclone.
+# that directory to s3://S3_BUCKET/S3_PREFIX/ with rclone. The media apps'
+# settings are backed up separately, by backup-media-config.sh.
 #
 # Scheduled daily by the nextcloud-offsite-backup systemd timer (see setup.sh).
 # Run by hand:  sudo systemctl start nextcloud-offsite-backup
@@ -22,18 +23,11 @@ for var in S3_BUCKET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY S3_REGION S3_PREFIX B
   [[ -n "${!var:-}" ]] || { echo "ERROR: ${var} is not set in .env" >&2; exit 1; }
 done
 
-# rclone reads the remote "offsite" from these variables, so no config file is needed.
-export RCLONE_CONFIG_OFFSITE_TYPE=s3
-if [[ -n "${S3_ENDPOINT_URL:-}" ]]; then
-  export RCLONE_CONFIG_OFFSITE_PROVIDER=Other RCLONE_CONFIG_OFFSITE_ENDPOINT="${S3_ENDPOINT_URL}"
-else
-  export RCLONE_CONFIG_OFFSITE_PROVIDER=AWS
-fi
-export RCLONE_CONFIG_OFFSITE_REGION="${S3_REGION}"
-export RCLONE_CONFIG_OFFSITE_ACCESS_KEY_ID="${S3_ACCESS_KEY_ID}"
-export RCLONE_CONFIG_OFFSITE_SECRET_ACCESS_KEY="${S3_SECRET_ACCESS_KEY}"
-# The bucket already exists, and a key limited to it may not be allowed to check.
-export RCLONE_CONFIG_OFFSITE_NO_CHECK_BUCKET=true
+# shellcheck source=s3-remote.sh
+source "${REPO_DIR}/scripts/s3-remote.sh"
+# The sync below would delete the media config backups if they were under S3_PREFIX.
+check_backup_prefixes || exit 1
+configure_offsite_remote
 
 REMOTE="offsite:${S3_BUCKET}/${S3_PREFIX}/"
 

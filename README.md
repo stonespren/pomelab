@@ -1,6 +1,6 @@
 # Home Server: Nextcloud and Media Stack
 
-Nextcloud All-in-One and a media stack on Debian, published through a Cloudflare Tunnel, with daily offsite backups of Nextcloud to S3-compatible storage.
+Nextcloud All-in-One and a media stack on Debian, published through a Cloudflare Tunnel, with daily offsite backups of Nextcloud and the media apps' settings to S3-compatible storage.
 
 You fill in a few values in `.env` and run `sudo ./setup.sh`. It installs everything, creates the Cloudflare tunnel, DNS records and Access apps, starts the containers, configures the media apps through their APIs and schedules backups. Anything that needs a person is written to `NEXT_STEPS.md`.
 
@@ -20,7 +20,8 @@ Nextcloud AIO                                  media apps
 (AIO's mastercontainer runs Apache,            (one Compose project
  PHP, PostgreSQL, Redis, cron, backups)         with Nextcloud)
 
-systemd timer (04:00) ── backup-to-s3.sh ──▶ S3 (copy of AIO's Borg backups)
+systemd timer (04:00) ── backup-to-s3.sh ─────────▶ S3 (copy of AIO's Borg backups)
+systemd timer (04:30) ── backup-media-config.sh ──▶ S3 (restic snapshots of MEDIA_CONFIG_DIR)
 ```
 
 | App | Address | Purpose |
@@ -58,6 +59,7 @@ FlareSolverr (Cloudflare challenge proxy for Prowlarr), Gluetun (the VPN), Declu
 | Decluttarr | API keys and qBittorrent login, in test mode | Turning off test mode after reviewing its logs |
 | Libation | Image and download folder | Running `scripts/audible-sync.sh` when you want to sync. See [Audible](#audible). |
 | Debian | Docker, OpenSSH server, key-only SSH, automatic security updates | Adding your SSH key, if the server doesn't have one yet |
+| Media backups | Daily encrypted snapshots of the apps' settings to S3 | Saving `.env` in a password manager |
 
 Each media app is configured once and then left alone, so changes you make in its UI are kept. To reconfigure one, delete its marker in `MEDIA_CONFIG_DIR/.setup-state/` and re-run `setup.sh`. If a step fails, setup carries on and adds the manual instructions to `NEXT_STEPS.md`.
 
@@ -248,17 +250,32 @@ AIO, daily at the time you choose (03:00 suggested)
 
 systemd timer nextcloud-offsite-backup, daily at 04:00
   └── backup-to-s3.sh → s3://S3_BUCKET/S3_PREFIX/  (rclone mirror)
+
+systemd timer media-config-backup, daily at 04:30
+  └── backup-media-config.sh → restic → s3://S3_BUCKET/MEDIA_BACKUP_PREFIX/
+        (MEDIA_CONFIG_DIR: encrypted, deduplicated, 7 daily, 4 weekly, 6 monthly)
 ```
 
 `backup-to-s3.sh` waits for a running AIO backup to finish, and refuses to mirror a directory that doesn't hold a Borg repository, so a wrong path can't wipe the offsite copy. Logs are in `journalctl -u nextcloud-offsite-backup`.
 
-Only Nextcloud is backed up offsite. Media files and `MEDIA_CONFIG_DIR` are not.
+`backup-media-config.sh` backs up the media apps' settings and databases: Sonarr's and Radarr's lists of shows and movies, Jellyfin's users and watch history, Audiobookshelf's listening progress, Seerr's requests, indexer and Usenet settings, and Libation's Audible sign-in. Caches, logs, downloaded artwork and the apps' own backup zips are left out. The apps keep live databases there, so they are stopped while restic reads the folder, usually for a minute or two, and started again straight after. The first run uploads everything and keeps them stopped longer. It waits for a running Audible sync to finish. Logs are in `journalctl -u media-config-backup`.
+
+Media files (`MEDIA_DATA_DIR`) are not backed up. They can be downloaded again from the lists in the settings backup.
+
+Two things are needed to restore, and neither is in the backups: the Borg password (from the AIO interface) and `.env`, which holds the S3 keys and `MEDIA_BACKUP_PASSWORD`. Keep both in a password manager.
+
+```bash
+sudo ./scripts/backup-media-config.sh snapshots   # list the media settings snapshots
+sudo systemctl start media-config-backup          # back up now
+```
 
 ### Restore on a new server
 
-1. Clone this repo, copy your old `.env` (or fill in a new one with the same S3 values), and run `sudo ./setup.sh`.
+1. Clone this repo, copy your old `.env` (it must keep `MEDIA_BACKUP_PASSWORD`, and the old API keys and `PUID`/`PGID` so the restored settings match), and run `sudo ./setup.sh`.
 2. `sudo ./scripts/backup-to-s3.sh restore` copies the archives from S3 into `BORG_BACKUP_DIR`.
 3. Open the AIO interface over SSH, choose **Restore former AIO instance from backup**, and enter the backup directory and the Borg password.
+4. `sudo ./scripts/backup-media-config.sh restore` stops the media apps, moves the settings `setup.sh` just created into `MEDIA_CONFIG_DIR/.pre-restore-<date>/`, restores the latest snapshot and starts the apps again. Add a snapshot ID from the `snapshots` list to restore an older one. Delete the `.pre-restore-*` folder once the apps look right.
+5. Re-download the media: in Sonarr and Radarr, run a search for all missing episodes and movies.
 
 ---
 
@@ -273,7 +290,7 @@ sudo docker compose logs -f sonarr         # one app's logs
 sudo docker logs nextcloud-aio-nextcloud   # an AIO container's logs
 sudo docker exec --user www-data nextcloud-aio-nextcloud php occ <command>
 sudo docker compose restart jellyfin
-systemctl list-timers nextcloud-offsite-backup
+systemctl list-timers nextcloud-offsite-backup media-config-backup
 ```
 
 AIO starts its own containers (`nextcloud-aio-*`), which `docker compose` doesn't list or stop. Stop those from the AIO interface.
@@ -292,6 +309,8 @@ AIO starts its own containers (`nextcloud-aio-*`), which `docker compose` doesn'
 │   ├── configure-media.sh       ← runs the media app steps in order (used by setup.sh)
 │   ├── media/                   ← one script per app, plus shared helpers in common.sh
 │   ├── backup-to-s3.sh          ← offsite copy and restore of Nextcloud's backups
+│   ├── backup-media-config.sh   ← backup and restore of the media apps' settings
+│   ├── s3-remote.sh             ← S3 connection shared by both backup scripts
 │   └── prepare-existing-server.sh ← one-off prep for servers set up by the old version
 ├── .env                     ← your settings and secrets (chmod 600, not in git)
 ├── .env.example             ← template
@@ -309,8 +328,8 @@ AIO starts its own containers (`nextcloud-aio-*`), which `docker compose` doesn'
 - **Admin apps and SSH are behind Cloudflare Access** as well as their own logins. SSH only accepts keys once you have added one. FlareSolverr has no login, so it is never published outside the Docker network.
 - **The AIO interface is SSH-only.** It is bound to `127.0.0.1` and has no route through the tunnel.
 - **qBittorrent and SABnzbd only run through the VPN.** A VPN hides your IP but doesn't change what you're allowed to download.
-- **`.env` holds every secret** (Cloudflare and S3 keys, the media admin password) and is `chmod 600`. Never commit it. The Cloudflare token can change your tunnel, DNS and Access apps, so keep it limited to this account and zone.
-- **The Borg password is the only key to your backups.** Keep it in a password manager, not on the server alone.
+- **`.env` holds every secret** (Cloudflare and S3 keys, the media admin password, the media backup password) and is `chmod 600`. Never commit it. The Cloudflare token can change your tunnel, DNS and Access apps, so keep it limited to this account and zone.
+- **The Borg password and `MEDIA_BACKUP_PASSWORD` are the only keys to your backups.** Keep them, and a copy of `.env`, in a password manager, not on the server alone.
 
 ---
 
@@ -327,3 +346,5 @@ AIO starts its own containers (`nextcloud-aio-*`), which `docker compose` doesn'
 **A media app wasn't configured automatically.** Re-run `sudo ./setup.sh`. Completed steps are skipped and failed ones retried. The reason is in the output as a `WARN` line, and the manual alternative is in `NEXT_STEPS.md`.
 
 **The offsite copy fails.** `journalctl -u nextcloud-offsite-backup` shows rclone's error. "Access Denied" usually means the key can't list the bucket.
+
+**The media settings backup fails.** `journalctl -u media-config-backup` shows restic's error. "wrong password or no key found" means `MEDIA_BACKUP_PASSWORD` in `.env` isn't the one the backups were made with. A failed backup still starts the apps again. If one is down anyway, run `sudo docker compose up -d`.

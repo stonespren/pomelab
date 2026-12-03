@@ -99,6 +99,12 @@ default_var MEDIA_ADMIN_PASSWORD     "$(random_hex)"
 default_var SONARR_API_KEY           "$(random_hex)"
 default_var RADARR_API_KEY           "$(random_hex)"
 default_var PROWLARR_API_KEY         "$(random_hex)"
+default_var MEDIA_BACKUP_PREFIX      media-config
+default_var MEDIA_BACKUP_PASSWORD    "$(random_hex)"
+
+# shellcheck source=scripts/s3-remote.sh
+source "${SCRIPT_DIR}/scripts/s3-remote.sh"
+check_backup_prefixes || fail "Change S3_PREFIX or MEDIA_BACKUP_PREFIX in ${ENV_FILE}, then run setup.sh again."
 
 # qBittorrent and SABnzbd only run under this profile, so they can't start without a VPN
 set_env_var COMPOSE_PROFILES "$([[ -n "${VPN_SERVICE_PROVIDER:-}" ]] && echo vpn || true)"
@@ -129,7 +135,7 @@ header "System Packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 PKGS_NEEDED=()
-for pkg in curl ca-certificates jq rclone unattended-upgrades openssh-server; do
+for pkg in curl ca-certificates jq rclone restic unattended-upgrades openssh-server; do
   dpkg -s "${pkg}" &>/dev/null || PKGS_NEEDED+=("${pkg}")
 done
 if [[ ${#PKGS_NEEDED[@]} -gt 0 ]]; then
@@ -269,42 +275,52 @@ else
 fi
 
 # =============================================================================
-# 7. Daily offsite backup
+# 7. Daily offsite backups
 # =============================================================================
-header "Offsite Backup"
+header "Offsite Backups"
 
-BACKUP_UNIT=nextcloud-offsite-backup
-chmod +x "${SCRIPT_DIR}/scripts/backup-to-s3.sh"
-
-cat > "/etc/systemd/system/${BACKUP_UNIT}.service" <<EOF
+# backup_timer UNIT SCRIPT TIME DESCRIPTION: run SCRIPT daily at TIME
+backup_timer() {
+  local unit="$1" script="${SCRIPT_DIR}/scripts/$2" time="$3" description="$4"
+  chmod +x "${script}"
+  cat > "/etc/systemd/system/${unit}.service" <<EOF
 # Managed by setup.sh
 [Unit]
-Description=Copy Nextcloud AIO backups to S3
+Description=${description}
 Wants=network-online.target
 After=network-online.target docker.service
 
 [Service]
 Type=oneshot
-ExecStart=${SCRIPT_DIR}/scripts/backup-to-s3.sh
+ExecStart=${script}
 EOF
-
-# After AIO's daily backup, which NEXT_STEPS.md suggests scheduling for 03:00
-cat > "/etc/systemd/system/${BACKUP_UNIT}.timer" <<EOF
+  cat > "/etc/systemd/system/${unit}.timer" <<EOF
 # Managed by setup.sh
 [Unit]
-Description=Daily offsite copy of Nextcloud AIO backups
+Description=Daily: ${description}
 
 [Timer]
-OnCalendar=*-*-* 04:00:00
+OnCalendar=*-*-* ${time}
 Persistent=true
 
 [Install]
 WantedBy=timers.target
 EOF
+}
 
+BACKUP_UNIT=nextcloud-offsite-backup
+MEDIA_BACKUP_UNIT=media-config-backup
+# After AIO's daily backup, which NEXT_STEPS.md suggests scheduling for 03:00
+backup_timer "${BACKUP_UNIT}" backup-to-s3.sh 04:00:00 "Copy Nextcloud AIO backups to S3"
+backup_timer "${MEDIA_BACKUP_UNIT}" backup-media-config.sh 04:30:00 "Back up the media apps' settings to S3"
 systemctl daemon-reload
-systemctl enable --now "${BACKUP_UNIT}.timer" >/dev/null
+systemctl enable --now "${BACKUP_UNIT}.timer" "${MEDIA_BACKUP_UNIT}.timer" >/dev/null
 log "Daily copy to s3://${S3_BUCKET}/${S3_PREFIX}/ scheduled for 04:00."
+log "Daily media settings backup to s3://${S3_BUCKET}/${MEDIA_BACKUP_PREFIX}/ scheduled for 04:30."
+
+if [[ ! -f /var/lib/media-config-backup/last-success ]]; then
+  note "Save a copy of \`.env\` in a password manager: \`MEDIA_BACKUP_PASSWORD\` is the only key to the media settings backups, and the S3 keys are needed to reach them. Then make the first backup: \`sudo systemctl start ${MEDIA_BACKUP_UNIT}\` (the media apps stop while it reads their files), and check \`journalctl -u ${MEDIA_BACKUP_UNIT}\` ends with \"Backup complete\"."
+fi
 
 # =============================================================================
 # 8. Configure the media apps
