@@ -22,14 +22,19 @@ configure_offsite_remote() {
 }
 
 # The Nextcloud copy is a mirror that deletes whatever else is under S3_PREFIX,
-# so the two backups must never share a prefix or sit one inside the other.
+# so no two backups may share a prefix or sit one inside another.
 check_backup_prefixes() {
-  local nextcloud="${S3_PREFIX:-}" media="${MEDIA_BACKUP_PREFIX:-}"
-  nextcloud="${nextcloud#/}"; nextcloud="${nextcloud%/}"
-  media="${media#/}"; media="${media%/}"
-  [[ -n "${nextcloud}" && -n "${media}" ]] || return 0
-  if [[ "${nextcloud}/" == "${media}/"* || "${media}/" == "${nextcloud}/"* ]]; then
-    echo "ERROR: S3_PREFIX (${S3_PREFIX}) and MEDIA_BACKUP_PREFIX (${MEDIA_BACKUP_PREFIX}) overlap. The Nextcloud copy deletes anything else under its prefix, so give them separate prefixes in .env." >&2
-    return 1
-  fi
+  local names=(S3_PREFIX MEDIA_BACKUP_PREFIX INVENTORY_BACKUP_PREFIX) prefixes=() p i j
+  for i in "${!names[@]}"; do
+    p="${!names[i]:-}"; p="${p#/}"; prefixes[i]="${p%/}"
+  done
+  for i in "${!names[@]}"; do
+    for ((j = i + 1; j < ${#names[@]}; j++)); do
+      [[ -n "${prefixes[i]}" && -n "${prefixes[j]}" ]] || continue
+      if [[ "${prefixes[i]}/" == "${prefixes[j]}/"* || "${prefixes[j]}/" == "${prefixes[i]}/"* ]]; then
+        echo "ERROR: ${names[i]} (${prefixes[i]}) and ${names[j]} (${prefixes[j]}) overlap. The Nextcloud copy deletes anything else under its prefix, so give each backup its own prefix in .env." >&2
+        return 1
+      fi
+    done
+  done
 }

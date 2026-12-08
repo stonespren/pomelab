@@ -1,8 +1,10 @@
-# Nextcloud All-in-One, the media stack and the Cloudflare Tunnel that publishes them.
+# Nextcloud All-in-One, the media stack, Home Inventory and the Cloudflare Tunnel
+# that publishes them.
 #
 #   Cloudflare edge (HTTPS)
 #     └── cloudflared (host network, outbound-only)
 #           ├── http://localhost:11000  Nextcloud (AIO's Apache)
+#           ├── http://localhost:3000   Home Inventory
 #           └── http://localhost:<port> the media apps
 #
 # setup.sh creates the tunnel and its routes, and fills in .env. Run it rather than
@@ -384,6 +386,88 @@ services:
       - "${MEDIA_BIND_IP:?run setup.sh}:13378:13378"
     networks: [media]
 
+  # ---------------------------------------------------------------------------
+  # Home Inventory
+  # ---------------------------------------------------------------------------
+  # https://github.com/stonespren/home-inventory: the app, Electric (streams
+  # Postgres changes to browsers) and Postgres, on a network of their own. Only
+  # the app has a port. It applies its database migrations when it starts.
+  #
+  # The app and Electric are pinned together, because a new app version may need
+  # a different Electric. To update, take both tags from the app's own
+  # docker-compose.yml at the version you want, then re-run setup.sh.
+  inventory:
+    image: ghcr.io/stonespren/home-inventory:sha-0ed14c0
+    container_name: inventory
+    restart: unless-stopped
+    depends_on:
+      inventory-postgres:
+        condition: service_healthy
+      inventory-electric:
+        condition: service_healthy
+    environment:
+      # Every printed QR label links to this address, so it must never change.
+      APP_URL: "https://inventory.${DOMAIN:?run setup.sh}"
+      APP_NAME: "${INVENTORY_APP_NAME:-Home Inventory}"
+      CURRENCY: "${INVENTORY_CURRENCY:-USD}"
+      BETTER_AUTH_SECRET: "${INVENTORY_AUTH_SECRET:?run setup.sh}"
+      DATABASE_URL: "postgresql://inventory:${INVENTORY_POSTGRES_PASSWORD:?run setup.sh}@inventory-postgres:5432/inventory"
+      ELECTRIC_URL: http://inventory-electric:3000
+      ELECTRIC_SECRET: "${INVENTORY_ELECTRIC_SECRET:?run setup.sh}"
+      STORAGE_DRIVER: local
+      STORAGE_PATH: /data/photos
+      # Cloudflare sets this to the visitor's IP, for sign-in rate limiting.
+      IP_ADDRESS_HEADERS: cf-connecting-ip
+    volumes:
+      # The image runs as UID 1000; setup.sh owns this directory to match.
+      - ${INVENTORY_DATA_DIR:?run setup.sh}/photos:/data/photos
+    ports:
+      - "${MEDIA_BIND_IP:?run setup.sh}:3000:3000"
+    networks: [inventory]
+
+  inventory-electric:
+    image: electricsql/electric:1.8.1
+    container_name: inventory-electric
+    restart: unless-stopped
+    depends_on:
+      inventory-postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgresql://inventory:${INVENTORY_POSTGRES_PASSWORD:?run setup.sh}@inventory-postgres:5432/inventory?sslmode=disable"
+      ELECTRIC_SECRET: "${INVENTORY_ELECTRIC_SECRET:?run setup.sh}"
+      ELECTRIC_STORAGE_DIR: /var/lib/electric
+    volumes:
+      # Only a cache, which Electric rebuilds from Postgres. Not backed up.
+      - ${INVENTORY_DATA_DIR:?run setup.sh}/electric:/var/lib/electric
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:3000/v1/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks: [inventory]
+
+  # Backed up with pg_dump by scripts/backup-inventory.sh, not by copying these files.
+  inventory-postgres:
+    image: postgres:17-alpine
+    container_name: inventory-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: inventory
+      POSTGRES_PASSWORD: "${INVENTORY_POSTGRES_PASSWORD:?run setup.sh}"
+      POSTGRES_DB: inventory
+    # Electric reads changes through logical replication.
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_replication_slots=10", "-c", "max_wal_senders=10"]
+    volumes:
+      - ${INVENTORY_DATA_DIR:?run setup.sh}/postgres:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: while a new data folder is set up, a temporary server answers on
+      # the socket only, and must not count as ready.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U inventory -d inventory"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    networks: [inventory]
+
 volumes:
   nextcloud_aio_mastercontainer:
     name: nextcloud_aio_mastercontainer
@@ -391,3 +475,5 @@ volumes:
 networks:
   media:
     name: media
+  inventory:
+    name: inventory

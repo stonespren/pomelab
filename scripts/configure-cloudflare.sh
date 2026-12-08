@@ -27,6 +27,8 @@ cloudflare_routes() {
     "seerr:http://${MEDIA_HOST}:${SEERR_PORT}:open"
     "audiobookshelf:http://${MEDIA_HOST}:${AUDIOBOOKSHELF_PORT}:open"
     "readmeabook:http://${MEDIA_HOST}:${READMEABOOK_PORT}:open"
+    # Outside Access so phones can open scanned QR labels; it has its own login.
+    "inventory:http://${MEDIA_HOST}:${INVENTORY_PORT}:open"
     "sonarr:http://${MEDIA_HOST}:${SONARR_PORT}:access"
     "radarr:http://${MEDIA_HOST}:${RADARR_PORT}:access"
     "prowlarr:http://${MEDIA_HOST}:${PROWLARR_PORT}:access"

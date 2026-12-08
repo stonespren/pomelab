@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
-# setup.sh — Set up or update the server: Nextcloud AIO, the media stack, the
-# Cloudflare Tunnel that publishes them, and offsite backups. Debian 12.
+# setup.sh — Set up or update the server: Nextcloud AIO, the media stack, Home
+# Inventory, the Cloudflare Tunnel that publishes them, and offsite backups.
+# Debian 12.
 #
 # Fill in the "Required" section of .env first (copy .env.example), then:
 #   sudo ./setup.sh
@@ -55,7 +56,8 @@ default_var() {
   grep -q "^$1=." "${ENV_FILE}" || set_env_var "$1" "${!1:-$2}"
 }
 
-random_hex() { od -An -N16 -tx1 /dev/urandom | tr -d ' \n'; }
+# random_hex [BYTES]: BYTES random bytes (16 by default) as hex
+random_hex() { od -An -N"${1:-16}" -tx1 /dev/urandom | tr -d ' \n'; }
 
 detect_timezone() {
   local tz
@@ -101,10 +103,16 @@ default_var RADARR_API_KEY           "$(random_hex)"
 default_var PROWLARR_API_KEY         "$(random_hex)"
 default_var MEDIA_BACKUP_PREFIX      media-config
 default_var MEDIA_BACKUP_PASSWORD    "$(random_hex)"
+default_var INVENTORY_DATA_DIR          /opt/inventory
+default_var INVENTORY_BACKUP_PREFIX     inventory
+default_var INVENTORY_POSTGRES_PASSWORD "$(random_hex 32)"
+default_var INVENTORY_AUTH_SECRET       "$(random_hex 32)"
+default_var INVENTORY_ELECTRIC_SECRET   "$(random_hex 32)"
+default_var INVENTORY_BACKUP_PASSWORD   "$(random_hex)"
 
 # shellcheck source=scripts/s3-remote.sh
 source "${SCRIPT_DIR}/scripts/s3-remote.sh"
-check_backup_prefixes || fail "Change S3_PREFIX or MEDIA_BACKUP_PREFIX in ${ENV_FILE}, then run setup.sh again."
+check_backup_prefixes || fail "Change one of the overlapping prefixes in ${ENV_FILE}, then run setup.sh again."
 
 # qBittorrent and SABnzbd only run under this profile, so they can't start without a VPN
 set_env_var COMPOSE_PROFILES "$([[ -n "${VPN_SERVICE_PROVIDER:-}" ]] && echo vpn || true)"
@@ -119,6 +127,7 @@ SEERR_PORT=5055
 JELLYFIN_PORT=8096
 AUDIOBOOKSHELF_PORT=13378
 READMEABOOK_PORT=3030
+INVENTORY_PORT=3000
 
 # Where this server, and cloudflared on its host network, reach the app ports
 MEDIA_HOST="${MEDIA_BIND_IP}"
@@ -245,7 +254,13 @@ done
 # The Seerr image always runs as UID 1000
 mkdir -p "${MEDIA_CONFIG_DIR}/seerr"
 chown 1000:1000 "${MEDIA_CONFIG_DIR}/seerr"
-log "Ready: ${NEXTCLOUD_DATADIR}, ${BORG_BACKUP_DIR}, ${MEDIA_CONFIG_DIR}, ${MEDIA_DATA_DIR}"
+
+# Home Inventory holds the database dump, so only root can list it. The postgres
+# image owns its folder itself, Electric runs as root, and the app as UID 1000.
+mkdir -p "${INVENTORY_DATA_DIR}"/{postgres,electric,photos}
+chmod 700 "${INVENTORY_DATA_DIR}"
+chown 1000:1000 "${INVENTORY_DATA_DIR}/photos"
+log "Ready: ${NEXTCLOUD_DATADIR}, ${BORG_BACKUP_DIR}, ${MEDIA_CONFIG_DIR}, ${MEDIA_DATA_DIR}, ${INVENTORY_DATA_DIR}"
 
 # =============================================================================
 # 5. Cloudflare Tunnel, routes, DNS and Access
@@ -310,16 +325,22 @@ EOF
 
 BACKUP_UNIT=nextcloud-offsite-backup
 MEDIA_BACKUP_UNIT=media-config-backup
+INVENTORY_BACKUP_UNIT=inventory-backup
 # After AIO's daily backup, which NEXT_STEPS.md suggests scheduling for 03:00
 backup_timer "${BACKUP_UNIT}" backup-to-s3.sh 04:00:00 "Copy Nextcloud AIO backups to S3"
 backup_timer "${MEDIA_BACKUP_UNIT}" backup-media-config.sh 04:30:00 "Back up the media apps' settings to S3"
+backup_timer "${INVENTORY_BACKUP_UNIT}" backup-inventory.sh 05:00:00 "Back up Home Inventory to S3"
 systemctl daemon-reload
-systemctl enable --now "${BACKUP_UNIT}.timer" "${MEDIA_BACKUP_UNIT}.timer" >/dev/null
+systemctl enable --now "${BACKUP_UNIT}.timer" "${MEDIA_BACKUP_UNIT}.timer" "${INVENTORY_BACKUP_UNIT}.timer" >/dev/null
 log "Daily copy to s3://${S3_BUCKET}/${S3_PREFIX}/ scheduled for 04:00."
 log "Daily media settings backup to s3://${S3_BUCKET}/${MEDIA_BACKUP_PREFIX}/ scheduled for 04:30."
+log "Daily Home Inventory backup to s3://${S3_BUCKET}/${INVENTORY_BACKUP_PREFIX}/ scheduled for 05:00."
 
 if [[ ! -f /var/lib/media-config-backup/last-success ]]; then
   note "Save a copy of \`.env\` in a password manager: \`MEDIA_BACKUP_PASSWORD\` is the only key to the media settings backups, and the S3 keys are needed to reach them. Then make the first backup: \`sudo systemctl start ${MEDIA_BACKUP_UNIT}\` (the media apps stop while it reads their files), and check \`journalctl -u ${MEDIA_BACKUP_UNIT}\` ends with \"Backup complete\"."
+fi
+if [[ ! -f /var/lib/inventory-backup/last-success ]]; then
+  note "Make sure your saved copy of \`.env\` includes \`INVENTORY_BACKUP_PASSWORD\`, the only key to the Home Inventory backups. Then make the first one: \`sudo systemctl start ${INVENTORY_BACKUP_UNIT}\`, and check \`journalctl -u ${INVENTORY_BACKUP_UNIT}\` ends with \"Backup complete\"."
 fi
 
 # =============================================================================
@@ -331,7 +352,24 @@ source "${SCRIPT_DIR}/scripts/configure-media.sh"
 configure_media
 
 # =============================================================================
-# 9. What is left for a person to do
+# 9. Home Inventory
+# =============================================================================
+header "Home Inventory"
+
+# The first account to sign up becomes the admin, and the address is public, so
+# claim it straight away. The app creates the table when it first starts, so a
+# failed query also means there is no account yet.
+inventory_users="$("${COMPOSE[@]}" exec -T inventory-postgres \
+  psql -U inventory -d inventory -tAc 'SELECT count(*) FROM "user"' 2>/dev/null || true)"
+if [[ "${inventory_users}" =~ ^[1-9] ]]; then
+  log "Home Inventory has ${inventory_users} account(s)."
+else
+  log "Home Inventory has no admin account yet."
+  note "Open https://inventory.${DOMAIN} now and create your account: the first one to sign up becomes the admin, and anyone who can reach the address could take it. Add the rest of the household from its settings. If the page doesn't load, check \`sudo docker compose logs inventory\`."
+fi
+
+# =============================================================================
+# 10. What is left for a person to do
 # =============================================================================
 ssh_target="${SUDO_USER:-your-user}@$(hostname -I | awk '{print $1}')"
 
@@ -363,6 +401,7 @@ write_list() { local item; for item in "$@"; do echo "- [ ] ${item}"; done; }
   for app in Jellyfin Seerr Audiobookshelf ReadMeABook Sonarr Radarr Prowlarr qBittorrent SABnzbd; do
     echo "| ${app} | https://${app,,}.${DOMAIN} |"
   done
+  echo "| Home Inventory | https://inventory.${DOMAIN} (its own accounts) |"
   echo "| SSH | \`ssh ${SUDO_USER:-your-user}@ssh.${DOMAIN}\`, with cloudflared on your computer (see README.md) |"
   echo "| AIO interface | https://localhost:8080 over \`ssh -L 8080:127.0.0.1:8080 ${ssh_target}\` |"
   if [[ ${#NEXTCLOUD_STEPS[@]} -gt 0 ]]; then
@@ -381,7 +420,7 @@ write_list() { local item; for item in "$@"; do echo "- [ ] ${item}"; done; }
 chmod 600 "${SCRIPT_DIR}/NEXT_STEPS.md"
 
 # =============================================================================
-# 10. Summary
+# 11. Summary
 # =============================================================================
 header "Done"
 
