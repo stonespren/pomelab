@@ -280,9 +280,13 @@ log "Pulling images..."
 # Libation's profile is never active, since it only runs on demand, so name it
 # here to keep its image up to date too.
 "${COMPOSE[@]}" --profile libation pull --quiet
+# Everything but cloudflared, which is updated at the very end: SSH through
+# ssh.DOMAIN runs over it, so replacing its container drops the session running
+# this script.
+mapfile -t services < <("${COMPOSE[@]}" config --services | grep -vx cloudflared)
 # gluetun stays unhealthy with bad VPN settings, which fails this command. That
 # keeps qBittorrent and SABnzbd stopped but shouldn't stop the rest of setup.
-if "${COMPOSE[@]}" up -d --remove-orphans; then
+if "${COMPOSE[@]}" up -d --remove-orphans "${services[@]}"; then
   log "All containers started."
 else
   warn "Not every container started."
@@ -429,3 +433,19 @@ echo ""
 cat "${SCRIPT_DIR}/NEXT_STEPS.md"
 echo ""
 echo -e "${YELLOW}Saved to ${SCRIPT_DIR}/NEXT_STEPS.md. See README.md for details.${NC}"
+
+# =============================================================================
+# 12. Cloudflare Tunnel
+# =============================================================================
+# Last, because a newer cloudflared image replaces the container, and with it
+# every SSH session through ssh.DOMAIN, this one included. It runs as its own
+# systemd unit so a dropped session can't stop Compose halfway, with the old
+# container stopped and the new one not yet started.
+header "Cloudflare Tunnel"
+log "Starting cloudflared. If its image changed and you're connected through ssh.${DOMAIN}, the connection drops for a few seconds. Setup is already complete."
+if systemd-run --quiet --wait --collect --unit=pomelab-cloudflared \
+  "$(command -v docker)" compose --project-directory "${SCRIPT_DIR}" up -d --no-deps cloudflared; then
+  log "cloudflared is up to date."
+else
+  warn "cloudflared did not start. Check \`journalctl -u pomelab-cloudflared\` and \`sudo docker logs cloudflared\`."
+fi
